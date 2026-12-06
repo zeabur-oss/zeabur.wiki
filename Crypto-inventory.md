@@ -281,8 +281,15 @@ v1.37.2+k3s1 on etcd, installed by Zeatend ([zeabur-oss/zeatend#184](https://git
 
 #### If a server loses its key
 
-A server without its key cannot read any Secret. The only way back is to restore the cluster's
-database from a backup. A backup is useless without the cluster's token,
+A server that lost only `encryption-config.json`, with the cluster's database and token intact,
+gets the file back when K3s starts: the file is part of K3s's bootstrap data in the database, and
+K3s writes a missing bootstrap file from there
+([bootstrap.go](https://github.com/k3s-io/k3s/blob/v1.37.2%2Bk3s1/pkg/cluster/bootstrap.go#L242-L265),
+[types.go](https://github.com/k3s-io/k3s/blob/v1.37.2%2Bk3s1/pkg/daemons/config/types.go#L301-L315)).
+Restart K3s on that server; restore nothing.
+
+When the database itself is lost or damaged, restore it from a backup. This rolls the cluster back
+to the backup. A backup is useless without the cluster's token,
 `/var/lib/rancher/k3s/server/token`, from the same time; Zeatend's docs already say this
 ([maintain.mdx](https://github.com/zeabur-oss/zeatend/blob/e0c61c34c5f40291e14d051562a672c94dcf03cc/docs/operations/maintain.mdx#L110-L121)).
 
