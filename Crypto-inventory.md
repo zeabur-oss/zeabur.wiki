@@ -34,7 +34,152 @@ Not written yet: [zeabur-oss/identity#286](https://github.com/zeabur-oss/identit
 
 ## Kubernetes authentication
 
-Not written yet: [#1385](https://github.com/zeabur-oss/zeabur/issues/1385).
+**In short.** A person signs in through Zeabur Identity, a Pod presents a service-account token,
+and control-plane components use certificates. Each has its own signing keys and rotation owner.
+The defaults below use classical signatures. Changing the Identity key leaves the other two
+paths unchanged. None of these defaults provides post-quantum authentication.
+
+**Software and evidence.** This is a source review for [#1385](https://github.com/zeabur-oss/zeabur/issues/1385).
+The examples use [K3s v1.36.0+k3s1](https://github.com/k3s-io/k3s/tree/09347304fd829ba8e9378bb16fe20bacba939e27),
+[RKE2 v1.36.0+rke2r1](https://github.com/rancher/rke2/blob/9ffd006828b8824adf130458fde78909f611e5e0/go.mod#L77)
+and an operator-managed [Kubernetes v1.36.0](https://github.com/kubernetes/kubernetes/tree/ecf6decece6a6de25a57aad9ba90b6ce580f6f78)
+cluster built with kubeadm. These are reference builds. No live cluster, custom CA or provider
+configuration was sampled. “Upstream sets it” includes choices made by the cluster operator.
+
+### Identity access token
+
+**What it protects.** The API server verifies who made a request and maps the user's name,
+groups and UID. Kubernetes authorization then decides what the user can do.
+
+**Algorithm and software.** We set the [Identity signing default](https://github.com/zeabur-oss/identity/blob/dfea83c0969296c0131514bebddfe1702f7186a4/crates/zeabur-identity-keys/README.md#L26-L43)
+to ES256 (P-256). Identity also has an RS256 key ring for OIDC.
+Our [authentication configuration](https://github.com/zeabur-oss/identity/blob/dfea83c0969296c0131514bebddfe1702f7186a4/crates/zeabur-identity-k8s/src/kube_config.rs#L344-L389)
+checks the issuer, accepted audiences, `client_id` and token lifetime. An Identity ID token
+lacks the required `client_id`.
+
+Upstream sets the verifier. All three reference builds use the same
+[structured configuration path](https://github.com/kubernetes/kubernetes/blob/ecf6decece6a6de25a57aad9ba90b6ce580f6f78/pkg/kubeapiserver/options/authentication.go#L517-L530)
+and [algorithm list](https://github.com/k3s-io/kubernetes/blob/97c892fc746ed3d273ad1ea58a9f1ecc2cf733ad/staging/src/k8s.io/apiserver/plugin/pkg/authenticator/token/oidc/oidc.go#L242-L257).
+They allow RS256, RS384, RS512, ES256, ES384, ES512, PS256, PS384 and PS512.
+The issuer must publish a matching public key. The [legacy OIDC flags](https://github.com/kubernetes/kubernetes/blob/ecf6decece6a6de25a57aad9ba90b6ce580f6f78/pkg/kubeapiserver/options/authentication.go#L205-L213)
+default to RS256 alone, which excludes the Identity default.
+
+**When it runs and other side.** Clients send access tokens to kube-apiserver. It checks
+signatures against the issuer's cached public keys and contacts discovery and JWKS endpoints
+to obtain keys. The operator chooses how each API server reaches the issuer.
+
+| Install | Operator control over the verifier |
+|---|---|
+| K3s | Pass the generated file through `kube-apiserver-arg` on every server. Internal discovery needs the embedded agent. |
+| RKE2 | Pass the same argument and mount the configuration directory read-only in the API server container. |
+| Operator-managed kubeadm | Supply `--authentication-config` and make the file visible to the static Pod. Remove conflicting OIDC flags and review anonymous access. |
+| Provider-hosted example, Amazon EKS | The provider exposes issuer, audience and claim mappings. Its documented interface requires public discovery and does not expose the full file or algorithm selector. |
+
+Sources for operator controls are [Identity's installation instructions](https://github.com/zeabur-oss/identity/blob/dfea83c0969296c0131514bebddfe1702f7186a4/crates/zeabur-identity-k8s/src/kube_config.rs#L408-L435)
+and [Amazon EKS OIDC settings](https://docs.aws.amazon.com/eks/latest/userguide/authenticate-oidc-identity-provider.html).
+
+**Keys.** We store signing keys in a Kubernetes Secret. Identity's key manager publishes each
+public key 24 hours before use, signs for seven days and retains it for another 24 hours by
+default. The cluster operator controls discovery trust. Internal discovery embeds the CA in the
+configuration. Public discovery relies on the control plane's trust store.
+
+**Open questions.** Kubernetes SIG Auth owns adding ML-DSA to the verifier. The Identity team
+owns proving overlap and rollback with a real API server under [#1375](https://github.com/zeabur-oss/zeabur/issues/1375).
+AWS owns the EKS verifier policy. Its documented settings alone cannot establish ES256 support
+or equivalence to Identity's claim checks.
+
+### Projected service-account token
+
+**What it protects.** A workload proves its service-account identity to the API server or
+another audience. This issuer has its own keys, independent of Identity.
+
+**When it runs and other side.** Upstream sets the [projection lifecycle](https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#serviceaccount-token-volume-projection).
+The kubelet requests a Pod-bound token through TokenRequest and refreshes the mounted file
+as it ages. The application must reread the file. The workload owner can request an audience
+and lifetime subject to server policy. Refreshing a token leaves the signing key unchanged.
+
+**Algorithm, software and keys** (upstream sets it). The [Kubernetes signer](https://github.com/kubernetes/kubernetes/blob/ecf6decece6a6de25a57aad9ba90b6ce580f6f78/pkg/serviceaccount/jwt.go#L114-L168)
+uses RS256 with an RSA key, or ES256, ES384 or ES512 with the corresponding EC curve.
+
+| Install | New local key and default signature | Who replaces it |
+|---|---|---|
+| K3s | RSA-2048, RS256. The first key in `server/tls/service.key` supplies `service.current.key`. | Cluster operator uses K3s CA rotation tooling and retains old verification keys during overlap. |
+| RKE2 | RSA-2048, RS256. The same key selection runs under RKE2's data directory. | Cluster operator uses RKE2 CA rotation tooling with the same overlap requirement. |
+| Operator-managed kubeadm | RSA-2048, RS256 by default. kubeadm reuses an existing key or generates `sa.key` and `sa.pub` under `/etc/kubernetes/pki`. | Control-plane operator manages signing and verification keys separately from certificate renewal. An external signer owns its own keys when configured. |
+
+[K3s key creation](https://github.com/k3s-io/k3s/blob/09347304fd829ba8e9378bb16fe20bacba939e27/pkg/daemons/control/deps/deps.go#L695-L726)
+and [RKE2's pinned K3s revision](https://github.com/k3s-io/k3s/blob/7bbbf7c9b258b049ec8d29e26556caecafa9f880/pkg/daemons/control/deps/deps.go#L695-L726)
+call [dynamiclistener v0.7.5](https://github.com/rancher/dynamiclistener/blob/974e2ce213b415dc5a272746d559b379a58794b4/cert/cert.go#L46-L72).
+The [API server arguments](https://github.com/k3s-io/k3s/blob/09347304fd829ba8e9378bb16fe20bacba939e27/pkg/daemons/control/server.go#L227-L247)
+separate the signing key from the verification bundle.
+[kubeadm key generation](https://github.com/kubernetes/kubernetes/blob/ecf6decece6a6de25a57aad9ba90b6ce580f6f78/cmd/kubeadm/app/phases/certs/certs.go#L71-L102)
+uses the cluster's key algorithm.
+
+**Open questions.** The cluster operator or hosted provider owns the actual key type,
+external signer choice and overlap period. Kubernetes SIG Auth owns the
+[external signing interface](https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/#control-plane-details).
+A hosted cluster needs its own evidence before assigning it a local signer default.
+
+### X.509 credentials
+
+**What it protects and when it runs.** At connection setup each peer verifies the certificate
+chain. Client certificates identify callers. Serving certificates identify endpoints. A
+kubeconfig can hold a client certificate, a bearer token or a command that obtains credentials.
+Only the certificate case follows the client-certificate lifecycle below.
+
+**Algorithm and software** (upstream sets it). K3s and RKE2 generate ECDSA P-256 keys through
+[the certificate path](https://github.com/k3s-io/k3s/blob/09347304fd829ba8e9378bb16fe20bacba939e27/pkg/daemons/control/deps/deps.go#L636-L658),
+[dynamiclistener's key loader](https://github.com/rancher/dynamiclistener/blob/974e2ce213b415dc5a272746d559b379a58794b4/cert/io.go#L87-L105)
+and [P-256 generator](https://github.com/rancher/dynamiclistener/blob/974e2ce213b415dc5a272746d559b379a58794b4/cert/cert.go#L156-L165).
+[kubeadm](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/) defaults to
+RSA-2048 and allows operator-selected keys. A leaf's public key alone does not establish the
+issuer's signature algorithm or the TLS key exchange.
+
+**Keys and other side** (upstream sets it). The table maps
+[K3s and RKE2 credentials](https://github.com/k3s-io/k3s/blob/09347304fd829ba8e9378bb16fe20bacba939e27/pkg/daemons/control/deps/deps.go#L101-L170)
+to the [Kubernetes PKI roles](https://kubernetes.io/docs/setup/best-practices/certificates/).
+Entries apply only when that component and credential exist. Each leaf has its own private key
+unless a distribution reuses one.
+
+| Credential | Holder and peer | Trust and rotation |
+|---|---|---|
+| Admin client | Administrator's kubeconfig → API server | Client CA. The administrator refreshes exported copies after renewal. |
+| Supervisor client | K3s or RKE2 supervisor → API server | Client CA, distribution lifecycle. |
+| Controller manager client | Controller manager → API server | Client CA, control-plane lifecycle. |
+| Scheduler client | Scheduler → API server | Client CA, control-plane lifecycle. |
+| Cloud controller client | Cloud controller → API server | Client CA, distribution lifecycle when bundled. |
+| Distribution controller client | K3s or RKE2 agent controller → API server | Client CA, distribution lifecycle. |
+| kube-proxy client | Node proxy → API server | Client CA where provisioned. kubeadm can use a service account instead. |
+| Kubelet client | Node → API server | Client CA, distribution lifecycle or kubelet client CSR rotation. |
+| API server client | API server → kubelet | Client CA. K3s and RKE2 [use the API server client key](https://github.com/k3s-io/k3s/blob/09347304fd829ba8e9378bb16fe20bacba939e27/pkg/daemons/control/server.go#L250-L260) for this role. |
+| Aggregation proxy client | API server → extension API servers | Request-header or front-proxy CA, control-plane lifecycle. |
+| API serving | API server → Kubernetes clients | Server CA distributed in kubeconfigs and Pod trust bundles. |
+| Kubelet serving | Kubelet → API server and metrics clients | Distribution server CA or operator-managed serving certificate. Serving CSRs need separate approval. |
+| Scheduler serving | Scheduler → health and metrics clients | Distribution server CA where provisioned. |
+| Controller manager serving | Controller manager → health and metrics clients | Distribution server CA where provisioned. |
+| etcd client | Control plane → etcd | etcd server CA, datastore operator. |
+| etcd server | etcd → datastore clients | etcd server CA, datastore operator. |
+| etcd peer | etcd member ↔ other members | etcd peer CA in K3s and RKE2. kubeadm normally shares the etcd CA. |
+
+**Rotation owners.** [K3s](https://docs.k3s.io/cli/certificate) and
+[RKE2](https://docs.rke2.io/security/certificates) keep server PKI under their data directory's
+`server/tls`. Each distribution renews its one-year leaves on startup within 120 days of expiry,
+reusing keys. The operator uses `certificate rotate` for fresh leaf keys. The client, server,
+request-header, etcd server and etcd peer CAs have separate trust roles. Default ten-year CAs
+require operator-led `certificate rotate-ca`. The datastore holds the authoritative bootstrap
+copy. External datastore credentials follow the datastore owner's policy.
+
+With [kubeadm](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/),
+the operator renews control-plane leaves during upgrades or with `kubeadm certs renew`.
+The main CA signs client and server credentials by default. The front-proxy and etcd CAs
+are separate. The operator or external PKI owner must plan CA replacement. Kubelet client
+rotation uses the CSR API. A provider-hosted control plane delegates these decisions to the
+provider, while the client owner maintains local kubeconfigs.
+
+**Open questions.** The distribution maintainer or hosted provider owns evidence for each
+installed certificate chain, its signature algorithms and its renewal policy. The cluster
+operator owns custom CA choices, exported kubeconfig copies and serving CSR approval.
+Kubernetes SIG Auth and the Go X.509 maintainers own support for new signature algorithms.
 
 ## TLS
 
