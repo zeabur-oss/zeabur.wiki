@@ -183,7 +183,127 @@ Kubernetes SIG Auth and the Go X.509 maintainers own support for new signature a
 
 ## TLS
 
-The other TLS connections are not written yet: [#1386](https://github.com/zeabur-oss/zeabur/issues/1386).
+**In short.** Every server we measured uses the post-quantum hybrid key exchange `X25519MLKEM768`
+when the client offers it, and every connection between our own programs and Kubernetes that we
+recorded used it. A client without it still gets a classical connection. All certificates use
+classical signatures (RSA or ECDSA). So a recording of today's traffic is protected against a later
+quantum computer when both sides are recent, but the proof of who the server is, is not
+post-quantum.
+
+### How we measured
+
+2026-12-25, on one server with released builds: Zeabur v0.3.15, Zeabur Identity v0.3.16 and
+Zeatend v0.2.1 with K3s v1.37.4+k3s1, its packaged Traefik 3.8.1, and cert-manager v1.22.0. A private
+CA signed the public addresses, because Let's Encrypt could not reach the machine. OpenSSL 3.5.5
+played the clients. The script is `scripts/tls-facts.sh` in zeabur-oss/zeabur; it prints the tables
+below for any list of servers, and from a recording of real connections.
+
+Not measured: RKE2 and its ingress controller, a cloud load balancer in front, a chain from Let's
+Encrypt, browsers, and Zeabur Builder with its registry.
+
+### Which clients each server accepts
+
+All values in this table are **we saw it**. “Classical client” offers only `X25519` and P-256.
+
+| Server | Hybrid client | Classical client | TLS 1.2 client | TLS 1.1 client |
+|---|---|---|---|---|
+| Traefik: Ingress of Zeabur and of Identity | TLS 1.3, `X25519MLKEM768` | TLS 1.3, `X25519` | TLS 1.2, `X25519` | refused |
+| Traefik: Gateway listener | TLS 1.3, `X25519MLKEM768` | TLS 1.3, `X25519` | TLS 1.2, `X25519` | refused |
+| Zeabur Proxy | TLS 1.3, `X25519MLKEM768` | TLS 1.3, `X25519` | TLS 1.2, `X25519` | refused |
+| Identity, listener inside the cluster | TLS 1.3, `X25519MLKEM768` | TLS 1.3, `X25519` | TLS 1.2, P-384 | refused |
+| kube-apiserver | TLS 1.3, `X25519MLKEM768` | TLS 1.3, `X25519` | TLS 1.2, `X25519` | refused |
+| kubelet | TLS 1.3, `X25519MLKEM768` | TLS 1.3, `X25519` | TLS 1.2, `X25519` | refused |
+| cert-manager webhook | TLS 1.3, `X25519MLKEM768` | TLS 1.3, `X25519` | TLS 1.2, `X25519` | refused |
+| metrics-server | TLS 1.3, `X25519MLKEM768` | TLS 1.3, `X25519` | TLS 1.2, `X25519` | refused |
+
+TLS 1.2 has no hybrid key exchange, so a TLS 1.2 client always gets a classical one. Traefik,
+Zeabur Proxy, Identity, kube-apiserver, the kubelet and the cert-manager webhook also refused a TLS
+1.2 client that offered only RSA key exchange, so a stolen certificate key does not open old
+recordings. The suites with TLS 1.3 were `TLS_AES_256_GCM_SHA384` for Zeabur Proxy and Identity,
+and `TLS_AES_128_GCM_SHA256` for the others.
+
+### What our programs agree on as clients
+
+We saw it: a recording while each program restarted. Every connection in it used TLS 1.3 with
+`X25519MLKEM768`.
+
+| Client | Servers |
+|---|---|
+| Zeabur | kube-apiserver; Identity through the Ingress; `oss-catalog.zeabur.com` |
+| Zeabur Identity | kube-apiserver |
+| kube-apiserver | Identity's listener inside the cluster, for its signing keys; the kubelet; the cert-manager webhook; metrics-server |
+| Traefik, cert-manager, metrics-server, CoreDNS, local-path-provisioner | kube-apiserver |
+
+Zeabur and Identity also offer P-384, `X25519` and P-256, so they can still talk to an older server.
+
+Not recorded: Zeabur's connection to Zeabur Proxy, which opens only when a signed-in person reads logs
+or usage history, and Identity's connections to outside sign-in providers. Both use the same
+rustls defaults as the connections above
+([proxy.rs](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/crates/zeabur/src/proxy.rs#L59-L67), [http.rs](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/crates/zeabur-identity-signin/src/upstream/http.rs#L54-L58)).
+
+### Public addresses: Ingress or Gateway
+
+**What it protects.** Everything a person sends to Zeabur and Zeabur Identity in the browser: the session, tokens, and
+values of Secrets they read or write. It must stay confidential for as long as those values
+are in use, so this is the first place where the hybrid key exchange matters.
+
+**Algorithm.** Upstream sets it: Traefik with Go's defaults. The chart sets no TLS option on the
+[Ingress](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/deploy/chart/zeabur/templates/ingress.yaml). The browser decides whether the connection is
+hybrid.
+
+**Keys.** cert-manager makes the certificate from the
+[ClusterIssuer that the chart names](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/deploy/chart/zeabur/values.yaml#L254-L261), `letsencrypt` by default. We saw
+a 2048-bit RSA key, valid for 90 days, for the Ingress and the Gateway. The signature on it is the CA's choice.
+
+**Other side.** Browsers, `zeaburctl`, Zeabur itself when it signs people in, and kube-apiserver
+when it was set up with `--discovery public`.
+
+### Zeabur Proxy
+
+**What it protects.** Log and usage queries from Zeabur, with the person's own token.
+
+**Algorithm and software.** We set it: rustls's defaults with aws-lc-rs, TLS 1.3 and 1.2
+([tls.rs](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/crates/zeabur-proxy/src/tls.rs#L46-L53)). Zeabur
+trusts only the proxy's own CA.
+
+**Keys.** The chart makes [a CA and a certificate for ten years](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/deploy/chart/zeabur/templates/proxy.yaml#L23-L24). We saw a 2048-bit RSA key,
+signed with RSA and SHA-256. To replace both, delete the Secret, upgrade and restart both
+Deployments, or bring your own Secret
+([values.yaml](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/deploy/chart/zeabur/values.yaml#L227-L234)). `proxy.enabled` is off by default.
+
+### Identity discovery inside the cluster
+
+**What it protects.** kube-apiserver reads the keys that verify people's tokens here. The keys are
+public; what matters is that they are the right ones, so the certificate matters more than the key
+exchange.
+
+**Algorithm and software.** We set it: rustls's defaults with aws-lc-rs, TLS 1.3 and 1.2
+([listener.rs](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/crates/zeabur-identity-tls/src/listener.rs#L55-L66)).
+
+**Keys.** cert-manager makes a CA and a certificate, both
+[ECDSA P-256](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/crates/zeabur-identity-k8s/src/internal_tls.rs#L119-L121). We saw P-256 with ECDSA and SHA-256, valid for 90 days.
+kube-apiserver's configuration holds the CA certificate, and [renewal keeps the CA's key](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/crates/zeabur-identity-k8s/src/internal_tls.rs#L16-L18), so
+that configuration works until the CA certificate in it expires. A new CA key needs a new
+configuration on every control-plane server.
+
+### Kubernetes
+
+**What it protects.** Every read and write of the cluster, Secrets included.
+
+**Algorithm.** Upstream sets it: Go's defaults in kube-apiserver and the kubelet.
+
+**Keys.** K3s makes them. We saw an ECDSA P-256 server certificate for one year, signed by a
+P-256 CA for ten years, for both kube-apiserver and the kubelet. See [X.509 credentials](#x509-credentials).
+
+### Older clients
+
+What the released versions do: TLS 1.3 with the hybrid first, then classical groups, then TLS 1.2
+with a temporary key. TLS 1.1 and older are refused.
+
+**Open questions.**
+
+- How long do classical groups and TLS 1.2 stay allowed? This is a decision of the maintainers and
+  not made yet: [#1386](https://github.com/zeabur-oss/zeabur/issues/1386).
 
 ### Builder: Git and the GitHub API over HTTPS
 
