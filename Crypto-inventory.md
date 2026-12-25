@@ -377,7 +377,103 @@ classical even though both sides support the hybrid.
 
 ## Secrets and backups
 
-The other install types (not Zeatend) are not written yet: [#1387](https://github.com/zeabur-oss/zeabur/issues/1387).
+**In short.** Every private key Zeabur uses is in a Kubernetes Secret, so whoever reads the cluster's
+database, or a backup of it, has the keys. Three things decide if a copy can be read: how the
+cluster encrypts Secrets on disk, how each backup is encrypted, and whether someone kept the
+backup's own key outside the cluster. Nothing here uses public-key encryption, so a quantum
+computer does not break the stored data the way it breaks RSA or elliptic curves. The steps below
+come from the sources; a restore across a changed key is not rehearsed yet
+([#2167](https://github.com/zeabur-oss/zeabur/issues/2167)).
+
+### Secrets on disk, by install type
+
+| Install | Encryption of Secrets in the cluster's database | Who holds the key |
+|---|---|---|
+| Zeatend | AES-CBC, turned on by Zeatend ([below](#zeatend-kubernetes-secrets-stored-on-k3s-servers)) | A file on each server |
+| Your own K3s | None, unless the server starts with `--secrets-encryption`; then AES-CBC by default ([K3s](https://github.com/k3s-io/docs/blob/b152b7d253f1fa1e65de7d2d015ede39ba40b3c2/docs/security/secrets-encryption.md)) | A file on each server |
+| RKE2 | AES-CBC, on by default ([RKE2](https://github.com/rancher/rke2-docs/blob/bde71fe98077945a1f6b172f0a9ee408f1c3630a/docs/security/secrets_encryption.md)) | A file on each server |
+| kubeadm and others | None, unless the operator configures it ([Kubernetes](https://github.com/kubernetes/website/blob/7420e6bb42351bac86b577b41cf0aa54e28a4e1a/content/en/docs/tasks/administer-cluster/encrypt-data.md)) | The operator |
+| Amazon EKS 1.28 or later | Envelope encryption with AWS KMS, on by default ([EKS](https://docs.aws.amazon.com/eks/latest/userguide/envelope-encryption.html)) | AWS |
+
+Upstream sets all of these except Zeatend's. Zeabur does not check the setting of a cluster that it
+did not install.
+
+### Keys that Zeabur keeps in Secrets
+
+| Secret | What the key does | If the key is lost or changes |
+|---|---|---|
+| `zeabur-identity-signing-keys` | Signs sign-in tokens: ES256 and RS256 private keys. The format has a version, and a server refuses a version or an algorithm it does not know ([store.rs](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/crates/zeabur-identity-keys/src/store.rs#L10-L28)). | People sign in again. Accounts and passkeys stay. |
+| `zeabur-identity-password-key` | Four keys are derived from it: one is mixed into each password hash (PBKDF2, 600,000 rounds), one seals authenticator secrets with AES-256-GCM-SIV, one protects recovery codes, one signs a cookie ([password.rs](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/crates/zeabur-identity-signin/src/password.rs#L181-L193)). | No password, authenticator code or recovery code works. There is no way to change the key and keep them. Passkeys stay. |
+| `zeabur-identity-internal-ca` | Signs the certificate that kube-apiserver checks. | The steps for a new CA are in [Identity's docs](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/docs/operations/backup-restore.mdx#L473). |
+| Zeabur's plan key (`planKey` in the chart) | Seals the Secret values a reviewed change carries, for 10 minutes, with AES-256-GCM ([sealing.rs](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/crates/zeabur-api/src/sealing.rs#L1-L24)). | Changes under review must be reviewed again. |
+| Zeabur's client secret (`issuer.clientSecret`) | Identifies Zeabur to Identity, which stores only its SHA-256 hash ([identity-client.yaml](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/deploy/chart/zeabur/templates/identity-client.yaml#L1-L30)). | Nobody can sign in to Zeabur until both sides match. |
+| `velero-backup-key` | Encrypts each Velero object in the bucket ([below](#velero-backups)). | Backups made with the old key cannot be read. |
+| `<claim>-backup` | Encrypts a volume's restic repository ([below](#volume-backups-with-k8up)). | The volume's backups cannot be read. |
+| Builder: a model's API key, webhook secrets | Builder does not make or encrypt them. A `Build` names a Secret in its own namespace ([cluster_builder.rs](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/crates/zeabur-builder-api/src/cluster_builder.rs#L236-L240)). Webhooks use HMAC-SHA256 ([webhook.rs](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/crates/zeabur-builder/src/webhook.rs#L12-L21)). | Replace the Secret, and the webhook's secret at the Git host. |
+
+Some keys are never stored. Identity seals unfinished sign-ins with an AES-256-GCM-SIV key that
+exists only in the process ([serve.rs](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/crates/zeabur-identity/src/serve.rs#L344)), and Zeabur does
+the same for its sign-in cookie with AES-256-GCM ([main.rs](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/crates/zeabur/src/main.rs#L176)).
+A restart ends the sign-ins that are under way and nothing else.
+
+### Velero backups
+
+**What it protects.** Every object of a project, Secrets included. Velero writes them to the bucket
+as they are, so a TLS private key or a database password is in the backup. A backup that includes
+the namespaces of Identity, Zeabur and Velero has every key in the table above, its own key too.
+
+**Algorithm.** The S3 server encrypts each object with a key that Velero sends (SSE-C, 32 bytes).
+Zeabur makes 24 random bytes and writes them as 32 characters of base64url, so the key has 192 bits
+of randomness ([backups.rs](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/crates/zeabur-api/src/cluster/backups.rs#L1307-L1315),
+[component.yaml](https://github.com/zeabur-oss/catalog/blob/a7056234db21d12b9ae2ee42931d62db2caafd71/components/velero/component.yaml#L42-L50)).
+
+**Keys.** Velero sends the key with every request, so the S3 server sees it, and the endpoint must
+use HTTPS. The copy in the cluster is lost with the cluster: keep one outside
+([docs](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/docs/cluster/backups.mdx#L222-L234)).
+
+**Volume files.** The Velero that Zeabur Catalog installs does not copy them, since it runs without
+the node agent ([component.yaml](https://github.com/zeabur-oss/catalog/blob/a7056234db21d12b9ae2ee42931d62db2caafd71/components/velero/component.yaml)). When an operator adds the node agent, Kopia encrypts the
+files with AES256-GCM-HMAC-SHA256
+([common.go](https://github.com/vmware-tanzu/velero/blob/v1.18.2/pkg/repository/udmrepo/kopialib/backend/common.go#L55)). Its password is in
+`velero-repo-credentials`. If that Secret does not exist, Velero makes it with the public password
+`static-passw0rd` ([keys.go](https://github.com/vmware-tanzu/velero/blob/v1.18.2/pkg/repository/keys/keys.go#L32-L64)), so create the Secret first.
+
+### Volume backups with K8up
+
+K8up copies a volume with restic, which encrypts with AES-256 in counter mode and Poly1305-AES
+([design](https://github.com/restic/restic/blob/v0.20.0/doc/design.rst)). Zeabur makes the password
+from 16 random bytes when the backup is set up, and keeps it in the project
+([volume_backups.rs](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/crates/zeabur-api/src/projects/volume_backups.rs#L245-L253)). Deleting the
+project deletes the password, and the page that deletes a project says so
+([project-deletion.tsx](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/web/src/components/plan/project-deletion.tsx#L115)).
+
+### Database backups
+
+CloudNativePG writes its files to the bucket without encryption
+([docs](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/docs/deploy/databases.mdx#L100)). They hold the rows and no Secret values. Use a bucket
+with server-side encryption.
+
+### Restore after a key changed
+
+1. **Restore the cluster's database first, when you have it.** It brings back every Secret as it was,
+   together with the data those keys protect. You need the server token and the encryption file or
+   token from the same time.
+2. **Identity.** A restored database brings back old signing keys. kube-apiserver may refuse new
+   tokens for up to five minutes, until it reads the published keys again. This was observed with
+   changed keys, not with a restored backup
+   ([rehearsal](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/docs/internal/signing-rehearsal.md)). Delete old
+   sessions, as [Identity's docs](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/docs/operations/backup-restore.mdx#L273) say.
+3. **Velero.** Before you install Velero in the new cluster, create `velero-backup-key` with the key
+   that the backups were made with. If the key was changed, older backups need the old one: make a
+   second backup location that names a Secret with the old key.
+4. **Volumes.** Create the `<claim>-backup` Secret with the old password before you restore.
+
+**Changing a key does not encrypt old copies again.** Keep the old key until the last backup made
+with it expires. To encrypt sooner, make a new backup and delete the old ones.
+
+**Open questions.** How the MongoDB, MySQL and MariaDB operators encrypt their backups is not
+listed. We did not check how the Zeabur plan key and client secret behave when only one of the two
+Secrets is restored.
 
 ### Zeatend: Kubernetes Secrets stored on K3s servers
 
