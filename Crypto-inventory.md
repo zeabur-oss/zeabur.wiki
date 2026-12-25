@@ -455,7 +455,210 @@ We have not rehearsed these steps.
 
 ## Signing and provenance
 
-The other signatures are not written yet: [#1388](https://github.com/zeabur-oss/zeabur/issues/1388).
+A SHA-256 digest says that a file or image is the expected one; a signature says who made it. Both
+appear below, and each entry says which one is checked. The entries describe Zeabur's own release,
+v0.3.15. Identity, Builder and Zeatend use the same shared release command, but we did not check
+their release files here.
+
+### Release files, images and the chart: cosign
+
+**In short.** The release workflow signs `SHA256SUMS`, the images and the chart without a key of
+our own. Sigstore gives the run a certificate for ten minutes, and the certificate names the
+workflow and the tag. There is no key to rotate or lose. The signatures are ECDSA, which is not
+post-quantum; Sigstore has to change that.
+
+**What it protects.** That a file, image or chart came from our release workflow at that tag. The
+signature on `SHA256SUMS` covers every other release file through its SHA-256.
+
+**Algorithm** (upstream sets it; we saw it, 2026-12-25). The run signs a SHA-256 digest with a
+one-time ECDSA P-256 key. Sigstore's intermediate CA signs the certificate with ECDSA and SHA-384.
+
+**Software** (we set it). cosign 3.1.6, called by the shared
+[release command](https://github.com/zeabur-oss/.github/blob/04f6352ae505034516bbe14e08f1727367a897ec/release/index.ts#L291-L337). It writes to the Rekor v2 log and adds a
+timestamp from Sigstore
+([signing config](https://github.com/zeabur-oss/.github/blob/04f6352ae505034516bbe14e08f1727367a897ec/release/index.ts#L22-L34)).
+
+**When it runs.** Once for each release. The `verify` job then checks every signature from the
+draft before the release becomes public
+([verifyAssets](https://github.com/zeabur-oss/.github/blob/04f6352ae505034516bbe14e08f1727367a897ec/release/index.ts#L428-L444)).
+
+**Keys** (upstream sets it). The one-time key is gone after the run. The trust roots are
+Sigstore's; cosign fetches them and Sigstore replaces them. What we control is the identity that
+may sign: `release.yml` in this repository, at a `v*` tag.
+
+**Other side.** Whoever follows [Release files and verification](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/docs/reference/releases.mdx),
+and our Homebrew job, which checks the signature before it writes the formula
+([homebrew.ts](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/scripts/homebrew.ts#L160)). Installing the chart does not check a signature: the
+chart names the images by digest, and Helm checks nothing about the chart itself.
+
+**Open questions.** Should an installation check the signature of the chart or the images?
+
+#### Replacing the signer: what happened
+
+We have already changed the signer once. Releases up to v0.2.0 were signed by the shared workflow
+in `zeabur-oss/.github`; later ones are signed by this repository's own `release.yml`. The
+documented command accepts both. On 2026-12-25 we ran it with cosign 3.1.3:
+
+| Release | Signer we accept | Result |
+| --- | --- | --- |
+| v0.1.1, v0.2.0 | either workflow, as documented | verifies |
+| v0.1.1, v0.2.0 | only this repository's workflow | rejected |
+| v0.3.0, v0.3.15 | either workflow, as documented | verifies |
+| v0.3.0, v0.3.15 | only this repository's workflow | verifies |
+| v0.3.15 | the release workflow of `zeabur-oss/builder` | rejected |
+| v0.3.15 | as documented, but for tag v0.3.14 | rejected |
+| v0.3.15, one character changed in `SHA256SUMS` | as documented | rejected |
+
+The server image of v0.3.15 also verifies, and is rejected for the workflow of `zeabur-oss/builder`.
+So an old release stays verifiable after its certificate has expired, as long as the documented
+command keeps the old signer in its list.
+
+### Release files, images and the chart: GitHub attestations
+
+**In short.** GitHub records which workflow, commit and tag built each file. It uses Sigstore too,
+so its strengths and limits are the same as above.
+
+**What it protects.** The link from a file's SHA-256 to the build that made it.
+
+**Algorithm** (upstream sets it). GitHub says that
+[public repositories use the Sigstore public instance](https://docs.github.com/en/actions/concepts/security/artifact-attestations).
+The certificate of v0.3.15's `zeaburctl` for macOS comes from the same Sigstore CA as above.
+
+**Software** (we set it). `actions/attest` v4.2.2
+([release.yml](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/.github/workflows/release.yml#L487)).
+
+**When it runs.** Once for each release, after the images are pushed and after `SHA256SUMS` is
+written.
+
+**Keys** (upstream sets it). As above. GitHub keeps the attestation, and `gh` looks it up by the
+file's SHA-256.
+
+**Other side.** `gh attestation verify`. On 2026-12-25 it accepted v0.3.15's `zeaburctl` for macOS,
+rejected it for the workflow of `zeabur-oss/builder`, and found no attestation for a changed copy.
+
+**Open questions.** None.
+
+### Desktop: the update key
+
+**In short.** Zeabur Desktop installs an update only when it is signed with one Ed25519 key, whose
+public half is built into the app. The same key has signed since v0.3.0. Ed25519 is not
+post-quantum. If we lose the private key, installed apps cannot update themselves any more.
+
+**What it protects.** That an update comes from us, and that it is the version it claims to be.
+
+**Algorithm** (upstream sets it; we saw it, 2026-12-25). minisign: Ed25519 over a BLAKE2b-512 digest
+of the file. A second signature covers a comment with the file name and the version.
+
+**Software.** Signing: `cargo tauri signer sign`
+([desktop-release.ts](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/scripts/desktop-release.ts#L123-L155)). Checking: tauri-plugin-updater
+2.14.1 with minisign-verify 0.3.0
+([Cargo.lock](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/desktop/Cargo.lock#L5149-L5150)). We require the signed version
+([tauri.conf.json](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/desktop/tauri.conf.json#L53-L63)), so an old, validly signed file cannot be
+offered as a newer one.
+
+**When it runs.** Signing: once for each release. Checking: when a person installs an update.
+
+**Keys** (we set it). The private key and its password are secrets of the GitHub environment
+`desktop-updater`, which only `main` and `v*` tags may use. The release guide asks the maintainer who
+made the key to keep its file somewhere safe
+([releasing.md](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/docs/internal/releasing.md#L243)). The public key, id `C2994A9A6B0BA88C`, is in
+`tauri.conf.json`.
+
+**Other side.** Every installed Zeabur Desktop. On 2026-12-25 we checked the macOS updates of v0.3.0
+and v0.3.15 with that public key. Both verify. A changed file is rejected, and so is a signature
+from another key that copies the key id.
+
+**Open questions.**
+
+- Is there a second copy of the private key, and who can reach it?
+- Should we plan a new key before we need one? See below.
+
+#### Moving installed apps to a new key
+
+This follows from the code. We have not rehearsed it.
+
+1. Release a version that contains the new public key, and sign its update with the old key. An
+   installed app checks with the key it was built with, so it accepts that version.
+2. From the next release on, sign with the new key.
+
+An app offers only the newest release of its channel
+([update.rs](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/desktop/src/update.rs#L42-L58)). Someone who skipped the version from step 1 is
+therefore offered an update signed with the new key, and their app refuses it. They must download
+Zeabur Desktop once by hand. The app takes a single public key, so it cannot accept both.
+
+#### If the update key is lost or stolen
+
+- **Lost.** No installed app can update itself. Make a new key, build it into the next release, and
+  ask people to download that release by hand. Its checksum, signature and Apple or Microsoft
+  signature do not depend on the lost key.
+- **Stolen.** The thief also needs our GitHub release to offer an update, because the app reads
+  releases only from this repository. Follow the two steps above at once, and tell people to
+  update.
+
+### macOS: Developer ID and notarization
+
+**In short.** macOS checks that `zeaburctl` and Zeabur Desktop are signed with our Developer ID and
+that Apple has scanned them. Apple owns the trust root and chooses the algorithm, which is RSA and
+not post-quantum.
+
+**What it protects.** That macOS opens the program without a warning, and that nobody changed it.
+
+**Algorithm** (upstream sets it; we saw it on Desktop v0.3.15). RSA-2048 with SHA-256, for our
+certificate and for Apple's Developer ID CA.
+
+**Software** (we set it). Apple's `codesign`, `notarytool` and `stapler`
+([package-desktop.sh](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/scripts/package-desktop.sh#L107-L136)).
+
+**When it runs.** Signing: once for each release. Checking: when macOS first opens the program.
+
+**Keys** (we set it). The certificate with its private key, and an App Store Connect API key, are
+secrets of the GitHub environment `apple-signing`. The certificate is valid until 2027-12-07.
+A maintainer makes the next one with Apple and replaces the secret.
+
+**Other side.** macOS. On 2026-12-25 it accepted Desktop v0.3.15 as "Notarized Developer ID". Apple
+says that an app signed while the certificate was valid
+[still runs after it expires, but not after it is revoked](https://developer.apple.com/support/developer-id/).
+
+**Open questions.** None.
+
+### Windows: Azure Artifact Signing
+
+**In short.** Windows checks that our programs are signed by us. Microsoft holds the private key and
+gives us a new certificate every day, so we have no key to keep. The algorithm is RSA, which is not
+post-quantum.
+
+**What it protects.** That Windows shows us as the publisher, and that nobody changed the program.
+
+**Algorithm** (upstream sets it; we saw it on `zeaburctl` v0.3.15). Our certificate has an RSA-3072
+key and is signed with RSA and SHA-384. We ask for SHA-256 file and timestamp digests
+([azure-signtool.sh](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/scripts/azure-signtool.sh#L35-L37)).
+
+**Software** (we set it). Microsoft's SignTool with the Artifact Signing plug-in 1.0.151, pinned by
+its SHA-256.
+
+**When it runs.** Signing: once for each release. Checking: when Windows runs the program.
+
+**Keys** (upstream sets it). The private key stays with Microsoft. The release signs in to Azure as
+the GitHub environment `windows-signing`, with no stored password. Microsoft renews the certificate
+daily, and each one is
+[valid for 72 hours](https://learn.microsoft.com/en-us/azure/artifact-signing/concept-certificate-management).
+A Microsoft timestamp shows that the file was signed inside that time.
+
+**Other side.** Windows. The release checks the signature of `zeaburctl` on Windows before it is
+published ([release-verify-windows.sh](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/scripts/release-verify-windows.sh)). For this page we read
+the certificate on macOS and matched the file's digest; we did not ask Windows.
+
+**Open questions.** None.
+
+### Install commands: checksums only
+
+**In short.** Two ways to install compare a SHA-256 and check no signature themselves.
+
+- The [one-command install](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/docs/install/one-command.mdx#L45-L51) downloads `zeabur-identityctl`
+  and its `SHA256SUMS` from the same release. That finds a broken download, but not a release that
+  someone replaced. The page says so.
+- Homebrew compares the SHA-256 in our formula. Our release job wrote it there after checking the
+  signature on `SHA256SUMS`.
 
 ### Builder: the GitHub App's JWT
 
@@ -548,7 +751,7 @@ chooses. What each connection agrees on belongs to
 | `zeabur-identity` | `p256`, `p384`, `p521`, `rsa`, `aes-gcm`, `aes-kw`, `argon2`, `md5`, `sha1`, `x509-cert` | [crypto-glue](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/Cargo.lock#L766) 0.2.3, for the passkey library webauthn-rs-core 0.6.3. Being in the tree does not mean that Identity uses each one. |
 | `zeabur`, `zeaburctl`, Desktop | `bcrypt` 0.19.3 | [Basic-auth passwords](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/crates/zeabur-plan/src/access.rs#L679), in the format that Traefik reads |
 | `zeabur`, `zeaburctl`, Desktop | `sha1`, `md-5` | WebSocket handshakes (tungstenite, axum) and the S3 client (rusty-s3). Neither is a signature. |
-| Desktop | `minisign-verify` 0.3.0 | Checks an update before it is installed. See [#1388](https://github.com/zeabur-oss/zeabur/issues/1388). |
+| Desktop | `minisign-verify` 0.3.0 | Checks an update before it is installed. See [Desktop: the update key](#desktop-the-update-key). |
 
 `ring`, OpenSSL, `native-tls` and `webpki-roots` are refused by `cargo deny` in all four repositories
 ([zeabur](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/deny.toml#L53-L58),
@@ -599,7 +802,7 @@ is cosign 3.1.6 and crane 0.22.1
 [identity](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/flake.nix#L13-L14),
 [builder](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/flake.nix#L13-L14),
 [zeatend](https://github.com/zeabur-oss/zeatend/blob/81af8d7679142ec18631a0f2b041873549ba3997/flake.nix#L13-L14)). The algorithms and trust
-roots of these signatures belong to [#1388](https://github.com/zeabur-oss/zeabur/issues/1388).
+roots of these signatures are in [Signing and provenance](#signing-and-provenance).
 
 ### Open questions
 
