@@ -187,6 +187,10 @@ The other TLS connections are not written yet: [#1386](https://github.com/zeabur
 
 ### Builder: Git and the GitHub API over HTTPS
 
+**Changed since.** The controller's values below are from 2026-12-06, with rustls 0.23.46. Builder
+v0.3.10 has rustls 0.23.49, which offers `X25519MLKEM768` first and ignores `prefer-post-quantum`, so
+the open question at the end is settled. See [Dependencies](#dependencies).
+
 **In short.** The Builder controller reads Git refs and calls the GitHub API over HTTPS with
 rustls; the build Job clones over HTTPS with curl. All connections we saw used TLS 1.3. GitLab and
 Bitbucket agreed on the post-quantum hybrid `X25519MLKEM768` with both clients; GitHub chose
@@ -228,6 +232,11 @@ self-hosted Git servers.
 ## SSH
 
 ### Builder: the controller reads Git refs over SSH
+
+**Changed since.** The observations below are from 2026-12-06, with russh 0.65.4. Builder v0.3.10 has
+russh 0.66.1 without ML-KEM and ECDSA, so its key exchange is the classical `curve25519-sha256`, and a
+server that proves itself with an ECDSA key fails
+([zeabur-oss/builder#396](https://github.com/zeabur-oss/builder/issues/396)). See [Dependencies](#dependencies).
 
 **In short.** When a `Build` uses a `git@` or `ssh://` source, the Builder controller connects to
 the Git server itself to find the commit to build. It speaks SSH through the Rust library russh,
@@ -477,4 +486,121 @@ once), puts it in the Secret, then deletes the old key on GitHub.
 
 ## Dependencies
 
-Not written yet: [#1384](https://github.com/zeabur-oss/zeabur/issues/1384).
+**In short.** Every Rust program we ship uses rustls for TLS and aws-lc-rs for the cryptography
+under it. At these versions rustls offers the post-quantum hybrid `X25519MLKEM768` first, on every
+connection it opens or accepts. Two libraries bring cryptography of their own: the SSH client in
+Zeabur Builder and the passkey library in Zeabur Identity.
+Builder v0.3.10 lost the post-quantum SSH key exchange when russh changed its features
+([zeabur-oss/builder#396](https://github.com/zeabur-oss/builder/issues/396)).
+
+**Evidence.** We read the versions and features with `cargo tree --locked -e normal`, at the released
+commits below, on 2026-12-25: every program for Linux on x86-64, and `zeaburctl` and Desktop also for
+macOS on Arm and Windows on x86-64. Linux on Arm uses the same lock files; we did not read its tree. A
+lock file is something we set: a release builds with `--locked`. We did not open the published files
+or watch a connection here.
+
+| Repository | Release | Lock file |
+|---|---|---|
+| zeabur | v0.3.15 | [Cargo.lock](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/Cargo.lock), [desktop/Cargo.lock](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/desktop/Cargo.lock) |
+| identity | v0.3.16 | [Cargo.lock](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/Cargo.lock) |
+| builder | v0.3.10 | [Cargo.lock](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/Cargo.lock) |
+| zeatend | v0.2.1 | [Cargo.lock](https://github.com/zeabur-oss/zeatend/blob/81af8d7679142ec18631a0f2b041873549ba3997/Cargo.lock) |
+
+### Programs
+
+We set the features in each workspace manifest
+([zeabur](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/Cargo.toml#L133),
+[identity](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/Cargo.toml#L74),
+[builder](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/Cargo.toml#L76-L79),
+[zeatend](https://github.com/zeabur-oss/zeatend/blob/81af8d7679142ec18631a0f2b041873549ba3997/Cargo.toml#L35)). In every program with
+rustls, its features include `aws_lc_rs`, `std` and `tls12`, so TLS 1.2 is still accepted. The
+aws-lc-rs features always include `aws-lc-sys`, the C library that is compiled in.
+
+| Program | rustls | aws-lc-rs | russh | Trusted certificates for the internet |
+|---|---|---|---|---|
+| `zeabur` (server) | [0.23.48](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/Cargo.lock#L2558) | [1.19.0](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/Cargo.lock#L235) | none | System store, through [rustls-platform-verifier](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/crates/zeabur-http/src/lib.rs#L261) 0.7.1 |
+| `zeabur-proxy` | 0.23.48 | 1.19.0 | none | None in its image. It reaches only the cluster. |
+| `zeaburctl` (Linux, macOS, Windows) | 0.23.48 | 1.19.0 | none | The operating system's store, through rustls-platform-verifier |
+| Zeabur Desktop (Linux, macOS, Windows) | [0.23.48](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/desktop/Cargo.lock#L4104) | [1.19.0](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/desktop/Cargo.lock#L303) | none | The operating system's store, through rustls-platform-verifier |
+| `zeabur-identity` (server) | [0.23.49](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/Cargo.lock#L3016) | [1.20.0](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/Cargo.lock#L291) | none | System bundle, through [rustls-native-certs](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/crates/zeabur-identity-tls/src/trust.rs#L27) 0.8.5 |
+| `zeabur-identityctl` | 0.23.49 | 1.20.0 | none | It reaches the cluster through [kube-rs](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/crates/zeabur-identityctl/src/main.rs#L129), which takes the CA from the kubeconfig |
+| `zeabur-builder` (controller) | [0.23.49](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/Cargo.lock#L2493) | [1.20.0](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/Cargo.lock#L201) | [0.66.1](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/Cargo.lock#L2395), feature `aws-lc-rs` only | System bundle, through [rustls-native-certs](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/crates/zeabur-builder/src/remote.rs#L115), plus a source's own CA |
+| `zeabur-builder-job` | 0.23.49 | 1.20.0 | none | System bundle, through [rustls-native-certs](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/crates/zeabur-builder-job/src/registry.rs#L144), plus the registry's own CA |
+| `zeabur-builder-agent` | 0.23.49 | 1.20.0 | none | System bundle, through [rustls-native-certs](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/crates/zeabur-builder-agent/src/http.rs#L80) |
+| `zeabur-builder-actions` | none | none | none | None. Its only cryptography is SHA-256 from `sha2`. |
+| `zeatend` | [0.23.48](https://github.com/zeabur-oss/zeatend/blob/81af8d7679142ec18631a0f2b041873549ba3997/Cargo.lock#L1555) | [1.19.0](https://github.com/zeabur-oss/zeatend/blob/81af8d7679142ec18631a0f2b041873549ba3997/Cargo.lock#L62) | none | The server's store, through reqwest and rustls-platform-verifier. A registry mirror [can add a CA](https://github.com/zeabur-oss/zeatend/blob/81af8d7679142ec18631a0f2b041873549ba3997/crates/zeatend-host/src/download.rs#L107-L123). |
+
+**Key exchange that rustls offers** (upstream sets it). We take aws-lc-rs's defaults. Up to 0.23.46
+the hybrid came last unless `prefer-post-quantum` was on
+([0.23.46](https://docs.rs/crate/rustls/0.23.46/source/src/crypto/aws_lc_rs/mod.rs)). In 0.23.48 and
+0.23.49 the order is `X25519MLKEM768`, `secp384r1`, `X25519`, `secp256r1`
+([0.23.48](https://docs.rs/crate/rustls/0.23.48/source/src/crypto/aws_lc_rs/mod.rs)), and that
+feature has no effect any more
+([documentation](https://docs.rs/crate/rustls/0.23.48/source/src/lib.rs)). The other side still
+chooses. What each connection agrees on belongs to
+[#1386](https://github.com/zeabur-oss/zeabur/issues/1386).
+
+**Cryptography outside aws-lc-rs** (upstream sets it, except bcrypt, which we chose).
+
+| Program | Library | What brings it in |
+|---|---|---|
+| `zeabur-builder` | `curve25519-dalek` 5.1.0 and `ed25519-dalek` 3.0.0 | russh. No ML-KEM and no ECDSA library is in the tree. |
+| `zeabur-identity` | `p256`, `p384`, `p521`, `rsa`, `aes-gcm`, `aes-kw`, `argon2`, `md5`, `sha1`, `x509-cert` | [crypto-glue](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/Cargo.lock#L766) 0.2.3, for the passkey library webauthn-rs-core 0.6.3. Being in the tree does not mean that Identity uses each one. |
+| `zeabur`, `zeaburctl`, Desktop | `bcrypt` 0.19.3 | [Basic-auth passwords](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/crates/zeabur-plan/src/access.rs#L679), in the format that Traefik reads |
+| `zeabur`, `zeaburctl`, Desktop | `sha1`, `md-5` | WebSocket handshakes (tungstenite, axum) and the S3 client (rusty-s3). Neither is a signature. |
+| Desktop | `minisign-verify` 0.3.0 | Checks an update before it is installed. See [#1388](https://github.com/zeabur-oss/zeabur/issues/1388). |
+
+`ring`, OpenSSL, `native-tls` and `webpki-roots` are refused by `cargo deny` in all four repositories
+([zeabur](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/deny.toml#L53-L58),
+[identity](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/deny.toml#L36-L42),
+[builder](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/deny.toml#L36-L41),
+[zeatend](https://github.com/zeabur-oss/zeatend/blob/81af8d7679142ec18631a0f2b041873549ba3997/deny.toml#L44-L49)).
+
+### Images
+
+| Image | Base | Trusted certificates |
+|---|---|---|
+| `zeabur` | [`scratch`](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/Containerfile#L1-L11) | Mozilla's bundle from Nixpkgs, `cacert` 3.131.1, copied at build time |
+| `zeabur-proxy` | [`scratch`](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/Containerfile.proxy#L1-L7) | None |
+| `identity` | [`scratch`](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/Containerfile#L1-L10) | Mozilla's bundle from Nixpkgs, `cacert` 3.131.1 |
+| `builder` | [`scratch`](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/images/controller/Containerfile#L1-L7) | Mozilla's bundle from Nixpkgs, `cacert` 3.131.1 |
+| `builder-job` | [`moby/buildkit` v0.34.2](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/images/job/Containerfile#L5-L12) | The base image's. It also brings curl, git and OpenSSH, described under [TLS](#tls) and [SSH](#ssh). |
+| `builder-railpack` | [Alpine 3.24.3 with Railpack v0.43.0](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/images/railpack/Containerfile#L4-L17) | The base image's. We have not inspected Railpack's own libraries. |
+
+We set the bundle's version: it comes from the Nixpkgs commit in each `flake.lock`
+([zeabur](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/flake.lock),
+[identity](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/flake.lock),
+[builder](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/flake.lock)). A new bundle reaches a cluster
+only with a new image. The two images that Zeabur starts for shells and tools
+([settings.rs](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/crates/zeabur-api/src/settings.rs#L234-L238))
+are third-party images pinned by digest, and we have not inspected their cryptography.
+
+### Ingress and certificates
+
+Upstream sets the cryptography of both programs: they use Go's standard library. We set the
+versions, in Zeabur Catalog. K3s and RKE2 can bring their own Traefik, which this table does not
+cover.
+
+| Component | Version in the catalog | Go version in its `go.mod` |
+|---|---|---|
+| Traefik | [v3.8.1, chart 43.3.0](https://github.com/zeabur-oss/catalog/blob/c9438fe06a70dab6437f71c6c06d4b4c79bbe94d/components/traefik/component.yaml#L89-L99) | [1.27.0, toolchain 1.27.4](https://github.com/traefik/traefik/blob/7f6c396774a2bdd95c708c7fa8e6af1779a4fc7b/go.mod#L3-L5) |
+| cert-manager | [v1.22.0](https://github.com/zeabur-oss/catalog/blob/c9438fe06a70dab6437f71c6c06d4b4c79bbe94d/components/cert-manager/component.yaml#L23-L28) | [1.27.4](https://github.com/cert-manager/cert-manager/blob/33474b711d73750e9b912e0a4f5daf22cb9aff4d/go.mod#L3) |
+
+### Release tools
+
+The shared release command signs images, charts and `SHA256SUMS` with cosign, and pushes images with
+crane ([index.ts](https://github.com/zeabur-oss/.github/blob/04f6352ae505034516bbe14e08f1727367a897ec/release/index.ts#L291-L337)).
+GitHub's `actions/attest` v4.2.2 makes the attestations
+([release.yml](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/.github/workflows/release.yml#L487)).
+Each repository's `flake.nix` takes both tools from its own Nixpkgs. At the four releases above that
+is cosign 3.1.6 and crane 0.22.1
+([shared shell](https://github.com/zeabur-oss/.github/blob/04f6352ae505034516bbe14e08f1727367a897ec/flake.nix#L63-L64),
+[zeabur](https://github.com/zeabur-oss/zeabur/blob/d46233e4f3ad2f66e084efd0e9fa492bc5372f64/flake.nix#L28-L32),
+[identity](https://github.com/zeabur-oss/identity/blob/90d8f34e152d0f64e750ee870aba87edb56d15c3/flake.nix#L13-L14),
+[builder](https://github.com/zeabur-oss/builder/blob/13906847e748a83f0da6028914660c6ff582ff44/flake.nix#L13-L14),
+[zeatend](https://github.com/zeabur-oss/zeatend/blob/81af8d7679142ec18631a0f2b041873549ba3997/flake.nix#L13-L14)). The algorithms and trust
+roots of these signatures belong to [#1388](https://github.com/zeabur-oss/zeabur/issues/1388).
+
+### Open questions
+
+- Which TLS library and certificates does Railpack use in `builder-railpack`?
